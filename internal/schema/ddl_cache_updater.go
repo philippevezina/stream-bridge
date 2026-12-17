@@ -158,14 +158,10 @@ func (u *DDLCacheUpdater) handleDropTable(mysqlDDL *DDLStatement, targetDatabase
 
 // handleRenameTable moves table schemas in cache to their new names
 func (u *DDLCacheUpdater) handleRenameTable(mysqlDDL *DDLStatement, targetDatabase string) error {
-	// Collect all schemas first before modifying cache to handle swap patterns
-	// (where table A renames to B and table B renames to A)
-	type cachedEntry struct {
-		schema *common.TableInfo
-		toName string
-	}
-	var entries []cachedEntry
-
+	// Apply the pairs one by one, left to right, as MySQL does. This handles the
+	// pt-online-schema-change swap (a TO _a_old, _a_new TO a) and chains through a
+	// temporary name (a TO tmp, b TO a, tmp TO b), which a collect-then-apply pass
+	// gets wrong because tmp is not in the cache until the first pair runs.
 	for _, pair := range mysqlDDL.RenamePairs {
 		existing, err := u.cacheManager.GetTableSchema(targetDatabase, pair.FromTable)
 		if err != nil {
@@ -173,22 +169,15 @@ func (u *DDLCacheUpdater) handleRenameTable(mysqlDDL *DDLStatement, targetDataba
 				zap.String("database", targetDatabase),
 				zap.String("from_table", pair.FromTable),
 				zap.String("to_table", pair.ToTable))
+			// The destination now holds a table the cache knows nothing about.
+			u.cacheManager.RemoveTableSchema(targetDatabase, pair.ToTable)
 			continue
 		}
 
-		entries = append(entries, cachedEntry{schema: existing, toName: pair.ToTable})
-	}
-
-	// Remove all source tables
-	for _, pair := range mysqlDDL.RenamePairs {
 		u.cacheManager.RemoveTableSchema(targetDatabase, pair.FromTable)
-	}
-
-	// Re-insert under new names
-	for _, entry := range entries {
-		entry.schema.Database = targetDatabase
-		entry.schema.Name = entry.toName
-		u.cacheManager.SetTableSchema(entry.schema)
+		existing.Database = targetDatabase
+		existing.Name = pair.ToTable
+		u.cacheManager.SetTableSchema(existing)
 	}
 
 	u.logger.Info("Renamed table schemas in cache",

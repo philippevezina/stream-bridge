@@ -45,6 +45,13 @@ type Processor struct {
 	tableQueuesMu sync.RWMutex                // protects tableQueues map
 	tableWorkers  map[string]*tableWorker     // per-table workers
 
+	// dmlInFlight counts DML events routed to a table queue but not yet handed to
+	// the batcher (atomic). The router increments it, table workers decrement it,
+	// and the DDL barrier waits for zero. A counter rather than a
+	// WaitGroup: after a barrier timeout the router keeps adding while an old
+	// Wait could still be pending, which WaitGroup forbids.
+	dmlInFlight atomic.Int64
+
 	// Add shutdown synchronization
 	shutdownOnce sync.Once
 	shutdown     chan struct{}
@@ -326,8 +333,19 @@ func (p *Processor) processEvents(ctx context.Context) {
 
 			p.updateMetrics(event)
 
+			// DDL runs here, in the router, in binlog order. Every DML event read
+			// before it is written to ClickHouse first, and no DML event read after
+			// it is routed until it is done. Per-table queues cannot give this
+			// order: a DDL event carries no table, and a RENAME TABLE touches
+			// several tables, so a table worker would race the other tables' DML.
+			if event.Type == common.EventTypeDDL {
+				p.handleDDLEvent(ctx, event)
+				continue
+			}
+
 			// Route event to its table queue
 			tableKey := fmt.Sprintf("%s.%s", event.Database, event.Table)
+			p.dmlInFlight.Add(1)
 			p.enqueueEventToTable(tableKey, event)
 		}
 	}
@@ -977,8 +995,114 @@ func (p *Processor) executeDDLTransaction(ctx context.Context, event *common.Eve
 		return fmt.Errorf("schema validation failed: %w", err)
 	}
 
+	if mysqlDDL.Type == schema.DDLTypeRenameTable {
+		return p.executeRenameTable(ctx, chDDL, mysqlDDL)
+	}
+
 	// Execute DDL statements (now using native SQL idempotency with IF NOT EXISTS / IF EXISTS)
 	return p.executeDDLStatements(ctx, chDDL, mysqlDDL, event)
+}
+
+// renameTarget is the part of the ClickHouse client a RENAME TABLE needs.
+type renameTarget interface {
+	TableExists(ctx context.Context, database, table string) (bool, error)
+	ExecuteDDL(ctx context.Context, ddlStatement string) error
+}
+
+// executeRenameTable applies a RENAME TABLE one pair at a time and keeps the
+// schema cache in step.
+func (p *Processor) executeRenameTable(ctx context.Context, chDDL *schema.ClickHouseDDL, mysqlDDL *schema.DDLStatement) error {
+	start, err := applyRenameTable(ctx, p.chClient, chDDL, mysqlDDL.RenamePairs, p.logger)
+	if err != nil {
+		return err
+	}
+
+	if start == 0 {
+		if err := p.cacheUpdater.UpdateCacheAfterDDL(mysqlDDL, chDDL.Database, chDDL.Table); err != nil {
+			p.logger.Error("Schema cache update failed after RENAME TABLE",
+				zap.String("database", chDDL.Database),
+				zap.Error(err))
+		} else {
+			return nil
+		}
+	}
+
+	// A resumed rename (or a failed cache update) leaves the cache in an unknown
+	// state for these tables: drop them so the next access reads ClickHouse.
+	for _, pair := range mysqlDDL.RenamePairs {
+		p.cacheUpdater.InvalidateTable(chDDL.Database, pair.FromTable)
+		p.cacheUpdater.InvalidateTable(chDDL.Database, pair.ToTable)
+	}
+	return nil
+}
+
+// applyRenameTable runs chDDL.Statements, one single-pair RENAME per entry of
+// pairs, in order. ClickHouse Replicated databases cannot rename several tables in
+// one statement, so the pt-online-schema-change swap
+//
+//	RENAME TABLE a TO _a_old, _a_new TO a
+//
+// runs as two statements, and a failure or restart can fall between them. The
+// whole DDL is then retried (executeDDLWithRetry) or replayed from the binlog, so
+// this function first reads which tables exist and skips the pairs already
+// applied (schema.PlanRenameResume). It returns the index of the first pair it ran.
+//
+// If none of the tables exist in ClickHouse (they are not replicated), nothing is
+// done. If the tables present fit no point of the rename, it returns an error and
+// changes nothing.
+func applyRenameTable(ctx context.Context, ch renameTarget, chDDL *schema.ClickHouseDDL, pairs []schema.RenamePair, logger *zap.Logger) (int, error) {
+	if len(chDDL.Statements) != len(pairs) {
+		return 0, fmt.Errorf("RENAME TABLE translated to %d statements for %d pairs", len(chDDL.Statements), len(pairs))
+	}
+
+	existing := make(map[string]bool)
+	anyExists := false
+	for _, pair := range pairs {
+		for _, name := range []string{pair.FromTable, pair.ToTable} {
+			if _, checked := existing[name]; checked {
+				continue
+			}
+			exists, err := ch.TableExists(ctx, chDDL.Database, name)
+			if err != nil {
+				return 0, fmt.Errorf("RENAME TABLE: failed to check table %s: %w", name, err)
+			}
+			existing[name] = exists
+			anyExists = anyExists || exists
+		}
+	}
+
+	if !anyExists {
+		logger.Warn("RENAME TABLE: none of the tables exist in ClickHouse, nothing to rename",
+			zap.String("database", chDDL.Database),
+			zap.Int("pairs", len(pairs)))
+		return len(pairs), nil
+	}
+
+	start, err := schema.PlanRenameResume(pairs, existing)
+	if err != nil {
+		return 0, fmt.Errorf("manual intervention required: %w", err)
+	}
+
+	if start > 0 {
+		logger.Warn("RENAME TABLE was partly applied earlier, resuming",
+			zap.String("database", chDDL.Database),
+			zap.Int("pairs_already_applied", start),
+			zap.Int("total_pairs", len(pairs)))
+	}
+
+	for i := start; i < len(pairs); i++ {
+		logger.Info("Executing RENAME TABLE step",
+			zap.Int("step", i+1),
+			zap.Int("total_steps", len(pairs)),
+			zap.String("statement", chDDL.Statements[i]))
+
+		if err := ch.ExecuteDDL(ctx, chDDL.Statements[i]); err != nil {
+			return start, fmt.Errorf("RENAME TABLE step %d of %d failed (%d of %d pairs now applied, retry resumes from here): %w",
+				i+1, len(pairs), i, len(pairs), err)
+		}
+	}
+
+	return start, nil
 }
 
 // validateSchemaConsistency validates that the DDL won't break existing data
@@ -1502,6 +1626,9 @@ func (p *Processor) enqueueEventToTable(tableKey string, event *common.Event) {
 		p.logger.Warn("Cannot enqueue event, processor shutting down",
 			zap.String("table", tableKey),
 			zap.String("event_id", event.ID))
+		if event.Type != common.EventTypeDDL {
+			p.dmlInFlight.Add(-1)
+		}
 		return
 	case queue.eventChan <- event:
 		// Event sent successfully
@@ -1584,155 +1711,114 @@ func (tw *tableWorker) getNextEvent() *common.Event {
 	}
 }
 
-// processEvent processes a single event maintaining binlog order
+// processEvent hands a DML event to the batcher. DDL never reaches a table
+// worker: the router runs it (see handleDDLEvent).
 func (tw *tableWorker) processEvent(event *common.Event) {
-	switch event.Type {
-	case common.EventTypeDDL:
-		tw.processDDLEvent(event)
-	default:
-		// DML events - batch them for efficiency
-		tw.processor.batcher.addEvent(event)
-	}
+	defer tw.processor.dmlInFlight.Add(-1)
+	tw.processor.batcher.addEvent(event)
 }
 
-// processDDLEvent processes DDL events synchronously
-func (tw *tableWorker) processDDLEvent(event *common.Event) {
+// handleDDLEvent runs a DDL event in the router goroutine, after every DML event
+// read before it has been written to ClickHouse.
+func (p *Processor) handleDDLEvent(ctx context.Context, event *common.Event) {
+	if !p.ddlParser.IsSupported(event.SQL) {
+		p.logger.Debug("Skipping unsupported DDL statement",
+			zap.String("sql", event.SQL))
+		return
+	}
+
 	tableKey := fmt.Sprintf("%s.%s", event.Database, event.Table)
 
-	tw.processor.logger.Info("Processing DDL event",
+	p.logger.Info("Processing DDL event",
 		zap.String("table", tableKey),
 		zap.String("sql", event.SQL))
 
-	// For RENAME TABLE, flush all affected tables
-	if tw.processor.ddlParser.IsRenameTable(event.SQL) {
-		tw.flushRenameTableBatches(event)
-	} else {
-		// Wait for any pending batches to complete for this table
-		tw.waitForTableBatches(tableKey)
-	}
+	p.drainBeforeDDL(ctx)
 
-	// Execute DDL synchronously
-	if err := tw.processor.executeDDLWithRetry(tw.ctx, event, tableKey); err != nil {
-		tw.processor.logger.Error("DDL execution failed",
+	if err := p.executeDDLWithRetry(ctx, event, tableKey); err != nil {
+		p.logger.Error("DDL execution failed",
 			zap.String("table", tableKey),
 			zap.String("sql", event.SQL),
 			zap.Error(err))
 
 		// Attempt recovery
-		if recoveryErr := tw.processor.attemptDDLRecovery(tw.ctx, event, err); recoveryErr != nil {
-			tw.processor.logger.Error("DDL recovery failed",
+		if recoveryErr := p.attemptDDLRecovery(ctx, event, err); recoveryErr != nil {
+			p.logger.Error("DDL recovery failed",
 				zap.String("table", tableKey),
 				zap.Error(recoveryErr))
 		}
 
-		tw.processor.safeSendError(fmt.Errorf("DDL failed for table %s: %w", tableKey, err))
-	} else {
-		tw.processor.logger.Info("DDL executed successfully",
-			zap.String("table", tableKey),
-			zap.String("sql", event.SQL))
-
-		// Update metrics
-		atomic.AddUint64(&tw.processor.metrics.eventsSuccessful, 1)
-	}
-}
-
-// waitForTableBatches waits for pending batches to complete for a specific table
-func (tw *tableWorker) waitForTableBatches(tableKey string) {
-	timeout := tw.processor.cfg.DDLFlushTimeout
-	if timeout <= 0 {
-		timeout = 1 * time.Minute
-	}
-
-	ctx, cancel := context.WithTimeout(tw.ctx, timeout)
-	defer cancel()
-
-	// Get table-specific batch sync
-	tableBatchSync := tw.processor.batcher.getTableBatchSync(tableKey)
-
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		tableBatchSync.Wait()
-	}()
-
-	select {
-	case <-done:
-		tw.processor.logger.Debug("All table batches completed before DDL",
-			zap.String("table", tableKey))
-	case <-ctx.Done():
-		tw.processor.logger.Warn("Timeout waiting for table batches before DDL",
-			zap.String("table", tableKey),
-			zap.Duration("timeout", timeout))
-	}
-}
-
-// waitForAllBatches waits for all active batches across all tables to complete.
-// Used as a safe fallback when we can't determine specific tables to flush.
-func (tw *tableWorker) waitForAllBatches() {
-	timeout := tw.processor.cfg.DDLFlushTimeout
-	if timeout <= 0 {
-		timeout = 1 * time.Minute
-	}
-
-	ctx, cancel := context.WithTimeout(tw.ctx, timeout)
-	defer cancel()
-
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		tw.processor.batcher.activeBatches.Wait()
-	}()
-
-	select {
-	case <-done:
-		tw.processor.logger.Debug("All active batches completed before DDL")
-	case <-ctx.Done():
-		tw.processor.logger.Warn("Timeout waiting for all active batches before DDL",
-			zap.Duration("timeout", timeout))
-	}
-}
-
-// flushRenameTableBatches flushes batches for all tables affected by a RENAME TABLE statement
-func (tw *tableWorker) flushRenameTableBatches(event *common.Event) {
-	parsed, err := tw.processor.ddlParser.Parse(event.SQL)
-	if err != nil {
-		tw.processor.logger.Warn("Failed to parse RENAME TABLE for flush, waiting for all active batches",
-			zap.Error(err))
-		tw.waitForAllBatches()
+		p.safeSendError(fmt.Errorf("DDL failed for table %s: %w", tableKey, err))
 		return
 	}
 
-	// Collect unique table keys to flush
-	seen := make(map[string]bool)
-	var tableKeys []string
-	for _, pair := range parsed.RenamePairs {
-		fromDB := pair.FromDatabase
-		if fromDB == "" {
-			fromDB = event.Database
-		}
-		toDB := pair.ToDatabase
-		if toDB == "" {
-			toDB = event.Database
-		}
+	p.logger.Info("DDL executed successfully",
+		zap.String("table", tableKey),
+		zap.String("sql", event.SQL))
 
-		fromKey := fmt.Sprintf("%s.%s", fromDB, pair.FromTable)
-		toKey := fmt.Sprintf("%s.%s", toDB, pair.ToTable)
+	atomic.AddUint64(&p.metrics.eventsSuccessful, 1)
+}
 
-		if !seen[fromKey] {
-			seen[fromKey] = true
-			tableKeys = append(tableKeys, fromKey)
-		}
-		if !seen[toKey] {
-			seen[toKey] = true
-			tableKeys = append(tableKeys, toKey)
-		}
+// drainBeforeDDL waits until every DML event routed so far is written to
+// ClickHouse: handed to the batcher by its table worker, flushed, and processed.
+// Stops waiting after pipeline.ddl_flush_timeout, as before.
+func (p *Processor) drainBeforeDDL(ctx context.Context) {
+	timeout := p.cfg.DDLFlushTimeout
+	if timeout <= 0 {
+		timeout = 1 * time.Minute
 	}
 
-	tw.processor.logger.Info("Flushing batches for RENAME TABLE",
-		zap.Strings("tables", tableKeys))
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 
-	for _, key := range tableKeys {
-		tw.waitForTableBatches(key)
+	start := time.Now()
+
+	if !waitForZero(waitCtx, &p.dmlInFlight) {
+		p.logger.Warn("Timeout waiting for table queues to drain before DDL, executing DDL anyway",
+			zap.Duration("timeout", timeout))
+		return
+	}
+
+	p.batcher.flushAll()
+
+	if !waitGroupWithContext(waitCtx, &p.batcher.activeBatches) {
+		p.logger.Warn("Timeout waiting for active batches before DDL, executing DDL anyway",
+			zap.Duration("timeout", timeout))
+		return
+	}
+
+	p.logger.Debug("All pending DML written before DDL",
+		zap.Duration("elapsed", time.Since(start)))
+}
+
+// waitForZero waits until the atomic counter reaches zero, or returns false when
+// ctx ends first.
+func waitForZero(ctx context.Context, counter *atomic.Int64) bool {
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for counter.Load() > 0 {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-ticker.C:
+		}
+	}
+	return true
+}
+
+// waitGroupWithContext waits for wg, or returns false when ctx ends first.
+func waitGroupWithContext(ctx context.Context, wg *sync.WaitGroup) bool {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		wg.Wait()
+	}()
+
+	select {
+	case <-done:
+		return true
+	case <-ctx.Done():
+		return false
 	}
 }
 

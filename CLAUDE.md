@@ -108,11 +108,11 @@ The system uses Viper with these precedence levels:
 - Processes `RowsEvent` (INSERT/UPDATE/DELETE) and `QueryEvent` (DDL)
 - **DDL events use synchronization barriers** to ensure proper ordering with DML events
 - **DDL Synchronization Process**:
-  1. DDL events are detected and routed to dedicated processing channel
-  2. All pending DML events for the affected table are flushed
-  3. Workers complete processing current batches (with timeout)
-  4. DDL is executed synchronously
-  5. Normal DML processing resumes
+  1. The router (`processEvents`) sees a supported DDL event and stops routing
+  2. Every DML event routed before it, for all tables, reaches the batcher and is flushed
+  3. Workers complete processing current batches (up to `ddl_flush_timeout`)
+  4. DDL is executed synchronously in the router
+  5. Normal DML routing resumes
 - **DDL events are automatically translated and executed in ClickHouse** to keep schemas synchronized
 - Position tracking updates after each processed event
 - Table filtering happens at event processing level, not binlog level
@@ -159,6 +159,7 @@ The application maintains ClickHouse schema synchronization through real-time DD
 - **CREATE TABLE**: Full table creation with type mapping and engine selection
 - **ALTER TABLE**: ADD COLUMN, DROP COLUMN, MODIFY COLUMN operations
 - **DROP TABLE**: Table removal (marked as destructive operation)
+- **RENAME TABLE**: Runs one ClickHouse `RENAME` per pair, in MySQL order, because Replicated databases reject multi-table renames (pt-online-schema-change swaps). A retry or replay skips pairs already applied (`schema.PlanRenameResume`)
 - **Engine Support**: Only ReplacingMergeTree and ReplicatedReplacingMergeTree engines
 - **DDL Ordering**: DDL events are processed with synchronization barriers to prevent race conditions with DML events
 
