@@ -143,3 +143,61 @@ func TestDDLCacheUpdater_RenameTable_MultiPair(t *testing.T) {
 		t.Error("_invoice_details_new should have been removed from cache")
 	}
 }
+
+// A chain through a temporary name only works when pairs apply left to right:
+// tmp is not in the cache until the first pair runs.
+func TestDDLCacheUpdater_RenameTable_SwapThroughTemp(t *testing.T) {
+	logger := zap.NewNop()
+	cacheManager := NewCacheManager(logger)
+	translator := NewTranslator(logger, &TranslationOptions{
+		PreserveNullability: true,
+		CustomTypeMappings:  make(map[string]string),
+	})
+	updater := NewDDLCacheUpdater(cacheManager, translator, logger)
+
+	cacheManager.SetTableSchema(&common.TableInfo{
+		Database:    "ch_db",
+		Name:        "a",
+		Columns:     map[string]common.Column{"a_col": {Name: "a_col", Type: "Int64"}},
+		ColumnOrder: []string{"a_col"},
+	})
+	cacheManager.SetTableSchema(&common.TableInfo{
+		Database:    "ch_db",
+		Name:        "b",
+		Columns:     map[string]common.Column{"b_col": {Name: "b_col", Type: "Int64"}},
+		ColumnOrder: []string{"b_col"},
+	})
+
+	mysqlDDL := &DDLStatement{
+		Type: DDLTypeRenameTable,
+		RenamePairs: []RenamePair{
+			{FromTable: "a", ToTable: "tmp"},
+			{FromTable: "b", ToTable: "a"},
+			{FromTable: "tmp", ToTable: "b"},
+		},
+	}
+
+	if err := updater.UpdateCacheAfterDDL(mysqlDDL, "ch_db", ""); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	a, err := cacheManager.GetTableSchema("ch_db", "a")
+	if err != nil {
+		t.Fatalf("a should exist: %v", err)
+	}
+	if _, ok := a.Columns["b_col"]; !ok {
+		t.Error("a should hold b's schema after the swap")
+	}
+
+	b, err := cacheManager.GetTableSchema("ch_db", "b")
+	if err != nil {
+		t.Fatalf("b should exist: %v", err)
+	}
+	if _, ok := b.Columns["a_col"]; !ok {
+		t.Error("b should hold a's schema after the swap")
+	}
+
+	if cacheManager.HasTable("ch_db", "tmp") {
+		t.Error("tmp should not remain in cache")
+	}
+}

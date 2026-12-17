@@ -147,19 +147,21 @@ func TestDDLTranslator_RenameTable_MultiPair(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	if len(result.Statements) != 1 {
-		t.Fatalf("expected 1 statement, got %d", len(result.Statements))
+	// Replicated databases reject multi-pair RENAME TABLE: one statement per pair, in order.
+	expected := []string{
+		"RENAME TABLE `ch_db`.`integration_invoice_details` TO `ch_db`.`_integration_invoice_details_old`",
+		"RENAME TABLE `ch_db`.`_integration_invoice_details_new` TO `ch_db`.`integration_invoice_details`",
 	}
-
-	stmt := result.Statements[0]
-	if !strings.Contains(stmt, "RENAME TABLE") {
-		t.Errorf("expected RENAME TABLE statement, got: %s", stmt)
+	if len(result.Statements) != len(expected) {
+		t.Fatalf("expected %d statements, got %d: %v", len(expected), len(result.Statements), result.Statements)
 	}
-	if !strings.Contains(stmt, "`ch_db`.`integration_invoice_details` TO `ch_db`.`_integration_invoice_details_old`") {
-		t.Errorf("missing first rename pair in: %s", stmt)
-	}
-	if !strings.Contains(stmt, "`ch_db`.`_integration_invoice_details_new` TO `ch_db`.`integration_invoice_details`") {
-		t.Errorf("missing second rename pair in: %s", stmt)
+	for i, want := range expected {
+		if result.Statements[i] != want {
+			t.Errorf("statement %d:\nwant %s\ngot  %s", i, want, result.Statements[i])
+		}
+		if strings.Contains(result.Statements[i], ",") {
+			t.Errorf("statement %d renames more than one table: %s", i, result.Statements[i])
+		}
 	}
 }
 

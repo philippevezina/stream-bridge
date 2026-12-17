@@ -293,7 +293,12 @@ func (dt *DDLTranslator) translateRenameTable(mysqlDDL *DDLStatement, chDDL *Cli
 		return nil, fmt.Errorf("RENAME TABLE statement has no rename pairs")
 	}
 
-	var pairs []string
+	// One statement per pair, in the order MySQL applied them. ClickHouse Replicated
+	// databases reject RENAME TABLE with several pairs, and MySQL applies a multi-pair
+	// RENAME left to right, so running the pairs one by one gives the same end state.
+	// Statements[i] always belongs to RenamePairs[i]: the executor relies on it to
+	// resume a rename that stopped partway.
+	var statements []string
 	for _, pair := range mysqlDDL.RenamePairs {
 		fromTable := pair.FromTable
 		toTable := pair.ToTable
@@ -313,12 +318,10 @@ func (dt *DDLTranslator) translateRenameTable(mysqlDDL *DDLStatement, chDDL *Cli
 		escapedFrom := security.EscapeIdentifier(fromTable)
 		escapedTo := security.EscapeIdentifier(toTable)
 
-		pairs = append(pairs, fmt.Sprintf("%s.%s TO %s.%s", escapedDB, escapedFrom, escapedDB, escapedTo))
+		statements = append(statements, fmt.Sprintf("RENAME TABLE %s.%s TO %s.%s", escapedDB, escapedFrom, escapedDB, escapedTo))
 	}
 
-	renameStatement := fmt.Sprintf("RENAME TABLE %s", strings.Join(pairs, ", "))
-
-	chDDL.Statements = []string{renameStatement}
+	chDDL.Statements = statements
 	chDDL.IsDestructive = false
 	chDDL.Metadata["rename_pairs"] = fmt.Sprintf("%d", len(mysqlDDL.RenamePairs))
 
