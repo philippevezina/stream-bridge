@@ -437,10 +437,7 @@ func (dt *DDLTranslator) translateModifyColumn(database, table string, operation
 	var alterStatement strings.Builder
 	alterStatement.WriteString(fmt.Sprintf("ALTER TABLE %s.%s MODIFY COLUMN %s %s",
 		escapedDB, escapedTable, escapedCol, chCol.Type))
-
-	if chCol.DefaultValue != "" {
-		alterStatement.WriteString(fmt.Sprintf(" DEFAULT %s", chCol.DefaultValue))
-	}
+	alterStatement.WriteString(modifyColumnDefaultClause(chCol))
 
 	warning := ""
 	if strings.Contains(chCol.Type, "String") && operation.Column.Type != "String" {
@@ -500,10 +497,7 @@ func (dt *DDLTranslator) translateChangeColumn(database, table string, operation
 	var modifyStmt strings.Builder
 	modifyStmt.WriteString(fmt.Sprintf("ALTER TABLE %s.%s MODIFY COLUMN %s %s",
 		escapedDB, escapedTable, escapedNewCol, chCol.Type))
-
-	if chCol.DefaultValue != "" {
-		modifyStmt.WriteString(fmt.Sprintf(" DEFAULT %s", chCol.DefaultValue))
-	}
+	modifyStmt.WriteString(modifyColumnDefaultClause(chCol))
 	statements = append(statements, modifyStmt.String())
 
 	warning := ""
@@ -512,6 +506,23 @@ func (dt *DDLTranslator) translateChangeColumn(database, table string, operation
 	}
 
 	return statements, warning, nil
+}
+
+// modifyColumnDefaultClause returns the DEFAULT clause of a MODIFY COLUMN.
+// ClickHouse refuses to change a Nullable column to a non-Nullable type unless
+// the statement has a DEFAULT, whatever the data holds (error code 36). MySQL's
+// "MODIFY col ... NOT NULL" with no default is common, so a non-Nullable column
+// without a default gets the type's zero value. Every insert from the pipeline
+// names all columns, so this default never fills replicated rows.
+func modifyColumnDefaultClause(chCol *ClickHouseColumn) string {
+	if chCol.DefaultValue != "" {
+		return fmt.Sprintf(" DEFAULT %s", chCol.DefaultValue)
+	}
+	if strings.HasPrefix(chCol.Type, "Nullable(") {
+		return ""
+	}
+	escapedType := strings.ReplaceAll(strings.ReplaceAll(chCol.Type, `\`, `\\`), "'", `\'`)
+	return fmt.Sprintf(" DEFAULT defaultValueOfTypeName('%s')", escapedType)
 }
 
 func (dt *DDLTranslator) translateRenameColumn(database, table string, operation DDLOperation) (string, error) {

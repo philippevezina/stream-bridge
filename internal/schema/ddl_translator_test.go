@@ -272,3 +272,80 @@ func TestDDLTranslator_RenameColumn_MissingNames(t *testing.T) {
 		})
 	}
 }
+
+// ClickHouse refuses MODIFY COLUMN from Nullable(T) to T without a DEFAULT
+// (code 36), so a NOT NULL column with no MySQL default gets the type's zero.
+func TestDDLTranslator_ModifyColumn_DefaultClause(t *testing.T) {
+	tests := []struct {
+		name     string
+		action   DDLAction
+		oldName  string
+		column   DDLColumn
+		expected string
+	}{
+		{
+			name:     "NOT NULL without default gets zero default",
+			action:   DDLActionModifyColumn,
+			column:   DDLColumn{Name: "slug", Type: "VARCHAR(255)", Nullable: false, Attributes: map[string]string{}},
+			expected: "ALTER TABLE `mydb`.`t` MODIFY COLUMN `slug` String DEFAULT defaultValueOfTypeName('String')",
+		},
+		{
+			name:     "NOT NULL with MySQL default keeps it",
+			action:   DDLActionModifyColumn,
+			column:   DDLColumn{Name: "count", Type: "INT", Nullable: false, DefaultValue: "5", Attributes: map[string]string{}},
+			expected: "ALTER TABLE `mydb`.`t` MODIFY COLUMN `count` Int32 DEFAULT 5",
+		},
+		{
+			name:     "Nullable column gets no default",
+			action:   DDLActionModifyColumn,
+			column:   DDLColumn{Name: "slug", Type: "VARCHAR(255)", Nullable: true, Attributes: map[string]string{}},
+			expected: "ALTER TABLE `mydb`.`t` MODIFY COLUMN `slug` Nullable(String)",
+		},
+		{
+			name:     "CHANGE COLUMN NOT NULL without default gets zero default",
+			action:   DDLActionChangeColumn,
+			oldName:  "old_slug",
+			column:   DDLColumn{Name: "slug", Type: "VARCHAR(255)", Nullable: false, Attributes: map[string]string{}},
+			expected: "ALTER TABLE `mydb`.`t` MODIFY COLUMN `slug` String DEFAULT defaultValueOfTypeName('String')",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			logger := zap.NewNop()
+			translator := NewTranslator(logger, &TranslationOptions{
+				Engine:              clickhouse.EngineReplacingMergeTree,
+				PreserveNullability: true,
+				TimestampPrecision:  3,
+				DefaultStringLength: 255,
+				CustomTypeMappings:  make(map[string]string),
+			})
+			ddlTranslator := NewDDLTranslator(translator, logger)
+
+			col := tt.column
+			mysqlDDL := &DDLStatement{
+				Type:       DDLTypeAlterTable,
+				Database:   "mydb",
+				Table:      "t",
+				Operations: []DDLOperation{{Action: tt.action, Column: &col, OldName: tt.oldName}},
+			}
+
+			result, err := ddlTranslator.Translate(mysqlDDL, clickhouse.EngineReplacingMergeTree, "mydb")
+			if err != nil {
+				t.Fatalf("Translate failed: %v", err)
+			}
+			last := result.Statements[len(result.Statements)-1]
+			if last != tt.expected {
+				t.Errorf("got  %q\nwant %q", last, tt.expected)
+			}
+		})
+	}
+}
+
+func TestModifyColumnDefaultClause_EscapesType(t *testing.T) {
+	got := modifyColumnDefaultClause(&ClickHouseColumn{Type: "DateTime64(3, 'UTC')"})
+	want := ` DEFAULT defaultValueOfTypeName('DateTime64(3, \'UTC\')')`
+	if got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
