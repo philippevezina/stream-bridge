@@ -26,6 +26,13 @@ func writeServerCertPEM(t *testing.T, srv *httptest.Server) string {
 	return path
 }
 
+func TestBuildTLSConfigInlineCACertWithoutCertificates(t *testing.T) {
+	_, err := buildTLSConfig(&config.ClickHouseConfig{EnableSSL: true, CACert: "not a certificate"})
+	if err == nil || err.Error() != "clickhouse.ca_cert contains no PEM certificates" {
+		t.Fatalf("expected no-certificates error, got %v", err)
+	}
+}
+
 func TestBuildTLSConfigWithoutCAFile(t *testing.T) {
 	tlsConfig, err := buildTLSConfig(&config.ClickHouseConfig{EnableSSL: true})
 	if err != nil {
@@ -92,6 +99,16 @@ func TestBuildTLSConfigHandshake(t *testing.T) {
 
 	t.Run("ca_file and matching server_name succeed", func(t *testing.T) {
 		if err := dial(&config.ClickHouseConfig{EnableSSL: true, CAFile: caFile, ServerName: "example.com"}); err != nil {
+			t.Fatalf("handshake failed: %v", err)
+		}
+	})
+
+	t.Run("inline ca_cert and matching server_name succeed", func(t *testing.T) {
+		pemData, err := os.ReadFile(caFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := dial(&config.ClickHouseConfig{EnableSSL: true, CACert: string(pemData), ServerName: "example.com"}); err != nil {
 			t.Fatalf("handshake failed: %v", err)
 		}
 	})

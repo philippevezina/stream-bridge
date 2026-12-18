@@ -53,6 +53,7 @@ type ClickHouseConfig struct {
 	Password         string        `mapstructure:"password"`
 	EnableSSL        bool          `mapstructure:"enable_ssl"`
 	CAFile           string        `mapstructure:"ca_file"`
+	CACert           string        `mapstructure:"ca_cert"`
 	ServerName       string        `mapstructure:"server_name"`
 	DialTimeout      time.Duration `mapstructure:"dial_timeout"`
 	MaxOpenConns     int           `mapstructure:"max_open_conns"`
@@ -342,9 +343,15 @@ func validate(cfg *Config) error {
 		if cfg.ClickHouse.CAFile != "" {
 			return fmt.Errorf("clickhouse.ca_file requires clickhouse.enable_ssl: true")
 		}
+		if cfg.ClickHouse.CACert != "" {
+			return fmt.Errorf("clickhouse.ca_cert requires clickhouse.enable_ssl: true")
+		}
 		if cfg.ClickHouse.ServerName != "" {
 			return fmt.Errorf("clickhouse.server_name requires clickhouse.enable_ssl: true")
 		}
+	}
+	if cfg.ClickHouse.CAFile != "" && cfg.ClickHouse.CACert != "" {
+		return fmt.Errorf("clickhouse.ca_file and clickhouse.ca_cert cannot both be set")
 	}
 
 	// ClickHouse connection pool validation
