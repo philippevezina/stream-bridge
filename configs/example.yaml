@@ -55,7 +55,16 @@ clickhouse:
   database: "analytics"
   username: "replicator"
   password: "clickhouse_password"
+
+  # TLS for the native protocol. Use the TLS port (usually 9440) in addresses.
+  # Certificate verification is always on.
   enable_ssl: false
+  # PEM bundle of extra CAs to trust, added to the system roots for ClickHouse
+  # connections only. Needed when the server certificate comes from a private CA.
+  # ca_file: "/etc/stream-bridge/clickhouse-ca.pem"
+  # Name to verify the server certificate against, when the host in addresses
+  # (for example an IP) is not one of the certificate's names.
+  # server_name: "clickhouse.example.com"
   dial_timeout: "10s"
   max_open_conns: 10
   max_idle_conns: 5

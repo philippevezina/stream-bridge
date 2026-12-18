@@ -3,8 +3,10 @@ package clickhouse
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"database/sql"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -143,9 +145,11 @@ func (c *Client) connect() error {
 	}
 
 	if c.cfg.EnableSSL {
-		options.TLS = &tls.Config{
-			InsecureSkipVerify: false,
+		tlsConfig, err := buildTLSConfig(c.cfg)
+		if err != nil {
+			return err
 		}
+		options.TLS = tlsConfig
 	}
 
 	conn := clickhouse.OpenDB(options)
@@ -163,6 +167,34 @@ func (c *Client) connect() error {
 		zap.String("database", c.cfg.Database))
 
 	return nil
+}
+
+// buildTLSConfig returns the TLS config for the ClickHouse connection.
+// When ca_file is set, its certificates are added to a copy of the system
+// roots, so the process-wide trust store (used by other HTTPS clients) is
+// left untouched. Certificate verification is always on.
+func buildTLSConfig(cfg *config.ClickHouseConfig) (*tls.Config, error) {
+	tlsConfig := &tls.Config{
+		ServerName: cfg.ServerName,
+	}
+
+	if cfg.CAFile != "" {
+		pem, err := os.ReadFile(cfg.CAFile)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read clickhouse.ca_file %q: %w", cfg.CAFile, err)
+		}
+
+		pool, err := x509.SystemCertPool()
+		if err != nil || pool == nil {
+			pool = x509.NewCertPool()
+		}
+		if !pool.AppendCertsFromPEM(pem) {
+			return nil, fmt.Errorf("clickhouse.ca_file %q contains no PEM certificates", cfg.CAFile)
+		}
+		tlsConfig.RootCAs = pool
+	}
+
+	return tlsConfig, nil
 }
 
 // connOpenStrategy maps the config string to the clickhouse-go driver constant.
