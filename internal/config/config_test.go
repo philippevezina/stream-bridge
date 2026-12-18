@@ -93,6 +93,42 @@ func TestValidateConnOpenStrategy(t *testing.T) {
 	}
 }
 
+func TestValidateClickHouseTLS(t *testing.T) {
+	tests := []struct {
+		name       string
+		enableSSL  bool
+		caFile     string
+		serverName string
+		errorMsg   string
+	}{
+		{name: "ssl disabled with no TLS options is valid"},
+		{name: "ssl enabled with no TLS options is valid", enableSSL: true},
+		{name: "ssl enabled with ca_file and server_name is valid", enableSSL: true, caFile: "/etc/ssl/ch/ca.pem", serverName: "clickhouse.example.com"},
+		{name: "ca_file without ssl is invalid", caFile: "/etc/ssl/ch/ca.pem", errorMsg: "clickhouse.ca_file requires clickhouse.enable_ssl: true"},
+		{name: "server_name without ssl is invalid", serverName: "clickhouse.example.com", errorMsg: "clickhouse.server_name requires clickhouse.enable_ssl: true"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := minimalValidConfig()
+			cfg.ClickHouse.EnableSSL = tt.enableSSL
+			cfg.ClickHouse.CAFile = tt.caFile
+			cfg.ClickHouse.ServerName = tt.serverName
+
+			err := validate(cfg)
+			if tt.errorMsg == "" {
+				if err != nil {
+					t.Fatalf("expected no error but got: %v", err)
+				}
+				return
+			}
+			if err == nil || err.Error() != tt.errorMsg {
+				t.Fatalf("expected error %q, got %v", tt.errorMsg, err)
+			}
+		})
+	}
+}
+
 func TestValidateDDLClusterTimeoutAction(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -196,6 +232,43 @@ schema:
 	}
 	if cfg.Schema.ReplicaName != "{replica}" {
 		t.Errorf("expected replica_name, got %s", cfg.Schema.ReplicaName)
+	}
+}
+
+func TestLoadWithClickHouseTLS(t *testing.T) {
+	configContent := `
+mysql:
+  host: "localhost"
+  port: 3306
+  username: "root"
+  password: "pass"
+  database: "test"
+clickhouse:
+  addresses: ["clickhouse.example.com:9440"]
+  username: "default"
+  database: "test"
+  enable_ssl: true
+  ca_file: "/etc/stream-bridge/clickhouse-ca.pem"
+  server_name: "clickhouse.example.com"
+`
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(configPath, []byte(configContent), 0644); err != nil {
+		t.Fatalf("failed to write config file: %v", err)
+	}
+
+	cfg, err := Load(configPath)
+	if err != nil {
+		t.Fatalf("failed to load config: %v", err)
+	}
+
+	if !cfg.ClickHouse.EnableSSL {
+		t.Error("expected enable_ssl true")
+	}
+	if cfg.ClickHouse.CAFile != "/etc/stream-bridge/clickhouse-ca.pem" {
+		t.Errorf("expected ca_file, got %q", cfg.ClickHouse.CAFile)
+	}
+	if cfg.ClickHouse.ServerName != "clickhouse.example.com" {
+		t.Errorf("expected server_name, got %q", cfg.ClickHouse.ServerName)
 	}
 }
 

@@ -52,6 +52,8 @@ type ClickHouseConfig struct {
 	Username         string        `mapstructure:"username"`
 	Password         string        `mapstructure:"password"`
 	EnableSSL        bool          `mapstructure:"enable_ssl"`
+	CAFile           string        `mapstructure:"ca_file"`
+	ServerName       string        `mapstructure:"server_name"`
 	DialTimeout      time.Duration `mapstructure:"dial_timeout"`
 	MaxOpenConns     int           `mapstructure:"max_open_conns"`
 	MaxIdleConns     int           `mapstructure:"max_idle_conns"`
@@ -333,6 +335,16 @@ func validate(cfg *Config) error {
 	}
 	if cfg.ClickHouse.Username == "" {
 		return fmt.Errorf("clickhouse.username is required")
+	}
+
+	// ClickHouse TLS validation
+	if !cfg.ClickHouse.EnableSSL {
+		if cfg.ClickHouse.CAFile != "" {
+			return fmt.Errorf("clickhouse.ca_file requires clickhouse.enable_ssl: true")
+		}
+		if cfg.ClickHouse.ServerName != "" {
+			return fmt.Errorf("clickhouse.server_name requires clickhouse.enable_ssl: true")
+		}
 	}
 
 	// ClickHouse connection pool validation

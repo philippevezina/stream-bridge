@@ -132,7 +132,20 @@ clickhouse:
 | `database` | string | `default` | Target ClickHouse database |
 | `username` | string | **required** | ClickHouse username |
 | `password` | string | `""` | ClickHouse password |
-| `enable_ssl` | bool | `false` | Enable SSL/TLS for connections |
+| `enable_ssl` | bool | `false` | Enable SSL/TLS for connections. Use the server's TLS port (usually `9440`) in `addresses` |
+| `ca_file` | string | `""` | PEM bundle of CA certificates to trust, added to the system roots for ClickHouse connections only. Requires `enable_ssl` |
+| `server_name` | string | `""` | Name to verify the server certificate against, when the host in `addresses` is not one of its names. Requires `enable_ssl` |
+
+Certificate verification cannot be turned off. Startup fails if `ca_file` cannot be read or holds no PEM certificates.
+
+```yaml
+clickhouse:
+  addresses:
+    - "10.0.0.5:9440"
+  enable_ssl: true
+  ca_file: "/etc/stream-bridge/clickhouse-ca.pem"
+  server_name: "clickhouse-01.example.com"
+```
 
 ### Connection Pool Settings
 
