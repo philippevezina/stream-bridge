@@ -170,29 +170,39 @@ func (c *Client) connect() error {
 }
 
 // buildTLSConfig returns the TLS config for the ClickHouse connection.
-// When ca_file is set, its certificates are added to a copy of the system
-// roots, so the process-wide trust store (used by other HTTPS clients) is
-// left untouched. Certificate verification is always on.
+// When ca_file or ca_cert is set, its certificates are added to a copy of the
+// system roots, so the process-wide trust store (used by other HTTPS clients)
+// is left untouched. Certificate verification is always on.
 func buildTLSConfig(cfg *config.ClickHouseConfig) (*tls.Config, error) {
 	tlsConfig := &tls.Config{
 		ServerName: cfg.ServerName,
 	}
 
-	if cfg.CAFile != "" {
-		pem, err := os.ReadFile(cfg.CAFile)
+	var pem []byte
+	var source string
+	switch {
+	case cfg.CAFile != "":
+		data, err := os.ReadFile(cfg.CAFile)
 		if err != nil {
 			return nil, fmt.Errorf("failed to read clickhouse.ca_file %q: %w", cfg.CAFile, err)
 		}
-
-		pool, err := x509.SystemCertPool()
-		if err != nil || pool == nil {
-			pool = x509.NewCertPool()
-		}
-		if !pool.AppendCertsFromPEM(pem) {
-			return nil, fmt.Errorf("clickhouse.ca_file %q contains no PEM certificates", cfg.CAFile)
-		}
-		tlsConfig.RootCAs = pool
+		pem = data
+		source = fmt.Sprintf("clickhouse.ca_file %q", cfg.CAFile)
+	case cfg.CACert != "":
+		pem = []byte(cfg.CACert)
+		source = "clickhouse.ca_cert"
+	default:
+		return tlsConfig, nil
 	}
+
+	pool, err := x509.SystemCertPool()
+	if err != nil || pool == nil {
+		pool = x509.NewCertPool()
+	}
+	if !pool.AppendCertsFromPEM(pem) {
+		return nil, fmt.Errorf("%s contains no PEM certificates", source)
+	}
+	tlsConfig.RootCAs = pool
 
 	return tlsConfig, nil
 }

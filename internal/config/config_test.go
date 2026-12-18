@@ -98,6 +98,7 @@ func TestValidateClickHouseTLS(t *testing.T) {
 		name       string
 		enableSSL  bool
 		caFile     string
+		caCert     string
 		serverName string
 		errorMsg   string
 	}{
@@ -106,6 +107,9 @@ func TestValidateClickHouseTLS(t *testing.T) {
 		{name: "ssl enabled with ca_file and server_name is valid", enableSSL: true, caFile: "/etc/ssl/ch/ca.pem", serverName: "clickhouse.example.com"},
 		{name: "ca_file without ssl is invalid", caFile: "/etc/ssl/ch/ca.pem", errorMsg: "clickhouse.ca_file requires clickhouse.enable_ssl: true"},
 		{name: "server_name without ssl is invalid", serverName: "clickhouse.example.com", errorMsg: "clickhouse.server_name requires clickhouse.enable_ssl: true"},
+		{name: "ssl enabled with ca_cert is valid", enableSSL: true, caCert: "-----BEGIN CERTIFICATE-----"},
+		{name: "ca_cert without ssl is invalid", caCert: "-----BEGIN CERTIFICATE-----", errorMsg: "clickhouse.ca_cert requires clickhouse.enable_ssl: true"},
+		{name: "ca_file and ca_cert together are invalid", enableSSL: true, caFile: "/etc/ssl/ch/ca.pem", caCert: "-----BEGIN CERTIFICATE-----", errorMsg: "clickhouse.ca_file and clickhouse.ca_cert cannot both be set"},
 	}
 
 	for _, tt := range tests {
@@ -113,6 +117,7 @@ func TestValidateClickHouseTLS(t *testing.T) {
 			cfg := minimalValidConfig()
 			cfg.ClickHouse.EnableSSL = tt.enableSSL
 			cfg.ClickHouse.CAFile = tt.caFile
+			cfg.ClickHouse.CACert = tt.caCert
 			cfg.ClickHouse.ServerName = tt.serverName
 
 			err := validate(cfg)
@@ -269,6 +274,40 @@ clickhouse:
 	}
 	if cfg.ClickHouse.ServerName != "clickhouse.example.com" {
 		t.Errorf("expected server_name, got %q", cfg.ClickHouse.ServerName)
+	}
+}
+
+func TestLoadWithInlineClickHouseCA(t *testing.T) {
+	configContent := `
+mysql:
+  host: "localhost"
+  port: 3306
+  username: "root"
+  password: "pass"
+  database: "test"
+clickhouse:
+  addresses: ["clickhouse.example.com:9440"]
+  username: "default"
+  database: "test"
+  enable_ssl: true
+  ca_cert: |
+    -----BEGIN CERTIFICATE-----
+    MIIB
+    -----END CERTIFICATE-----
+`
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(configPath, []byte(configContent), 0644); err != nil {
+		t.Fatalf("failed to write config file: %v", err)
+	}
+
+	cfg, err := Load(configPath)
+	if err != nil {
+		t.Fatalf("failed to load config: %v", err)
+	}
+
+	want := "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+	if cfg.ClickHouse.CACert != want {
+		t.Errorf("ca_cert = %q, want %q (block scalar must keep newlines)", cfg.ClickHouse.CACert, want)
 	}
 }
 

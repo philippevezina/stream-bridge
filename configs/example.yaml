@@ -62,6 +62,12 @@ clickhouse:
   # PEM bundle of extra CAs to trust, added to the system roots for ClickHouse
   # connections only. Needed when the server certificate comes from a private CA.
   # ca_file: "/etc/stream-bridge/clickhouse-ca.pem"
+  # Or give the CA inline (not together with ca_file). Use a block scalar (|)
+  # so the PEM keeps its line breaks.
+  # ca_cert: |
+  #   -----BEGIN CERTIFICATE-----
+  #   ...
+  #   -----END CERTIFICATE-----
   # Name to verify the server certificate against, when the host in addresses
   # (for example an IP) is not one of the certificate's names.
   # server_name: "clickhouse.example.com"

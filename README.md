@@ -105,7 +105,7 @@ cp configs/minimal.yaml config.yaml
 Key configuration sections:
 
 - `mysql`: Source database connection and filtering
-- `clickhouse`: Target database connection settings, including TLS (`enable_ssl`, `ca_file`, `server_name`)
+- `clickhouse`: Target database connection settings, including TLS (`enable_ssl`, `ca_file` or `ca_cert`, `server_name`)
 - `pipeline`: Batch processing and performance tuning
 - `state`: Checkpoint storage and persistence settings
 - `schema`: Schema translation and DDL handling
